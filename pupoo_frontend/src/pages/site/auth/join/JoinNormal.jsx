@@ -5,14 +5,19 @@ import { tokenStore } from "../../../../app/http/tokenStore";
 import { useAuth } from "../AuthProvider";
 
 /**
- * ✅ JoinNormal (EMAIL 회원가입 전용)
+ * ✅ JoinNormal (EMAIL 회원가입)
  * - FORM -> OTP -> COMPLETE(이메일 인증) -> 가입완료 & 자동로그인
- * - A안: SOCIAL state로 들어오면 /auth/join/kakao 로 리다이렉트
- * - A안: 진입 시 kakao_* 세션 정리(혼선 방지)
+ *
+ * ✅ 안정화 포인트
+ * 1) ApiResponse 래핑/unwrap 혼재 대응: getApiData() 유틸로 signupKey 파싱 통일
+ * 2) 429(Too Many Requests) 사용자 메시지 + 재시도 방지
+ * 3) 연타 방지: loading 가드
+ * 4) PHONE 포맷 통일: 휴대폰은 digits로 전송(01012345678)
  */
 
-// 스타일은 기존(압축형) 유지
+// 스타일 그대로 유지 (사용자 제공)
 const styles = `
+
   body {
     font-family: 'Apple SD Gothic Neo', 'Noto Sans KR', sans-serif;
     background: #fff;
@@ -249,7 +254,6 @@ const styles = `
     color: #1a9ac9;
   }
 
-  /* Pet section */
   .pet-rows {
     display: flex;
     flex-direction: column;
@@ -392,28 +396,47 @@ const styles = `
   }
 
   .error-text {
-    margin: 8px 0 0;
-    color: #d93025;
+    color: #e11d48;
+    margin-top: -20px;
+    margin-bottom: 20px;
     font-size: 13px;
-    text-align: center;
+    white-space: pre-line;
   }
 `;
+
+// ✅ ApiResponse / unwrap 혼재 대응 유틸
+function getApiData(res) {
+  // 1) 이미 data(T)로 unwrap된 경우
+  if (
+    res &&
+    typeof res === "object" &&
+    ("signupKey" in res || "accessToken" in res)
+  ) {
+    return res;
+  }
+  // 2) ApiResponse<T>를 그대로 받은 경우: { success, data, error }
+  if (res && typeof res === "object" && "data" in res) {
+    return res.data;
+  }
+  return null;
+}
+
+const digitsOnly = (s) => (s || "").replace(/[^0-9]/g, "");
 
 export default function JoinNormal() {
   const navigate = useNavigate();
   const location = useLocation();
   const { login } = useAuth();
 
-  // ✅ 회원구분
   const [memberType, setMemberType] = useState("individual");
 
-  // ✅ 가입 입력값
   const [form, setForm] = useState({
     id: "",
-    email: "",
     password: "",
     passwordConfirm: "",
     nickname: "",
+    name: "",
+    email: "",
     tel1: "02",
     tel2: "",
     tel3: "",
@@ -423,35 +446,34 @@ export default function JoinNormal() {
     postcode: "",
     address: "",
     addressDetail: "",
+    employeeId: "",
   });
 
-  // ✅ 부가(현재 가입 플로우에 포함 X)
   const [pets, setPets] = useState([{ type: "dog", age: "" }]);
-
   const [error, setError] = useState("");
 
-  // ✅ 플로우 상태
+  // ✅ 플로우
   const [step, setStep] = useState("FORM"); // FORM -> OTP -> COMPLETE
   const [signupKey, setSignupKey] = useState(null);
   const [otpCode, setOtpCode] = useState("");
   const [loading, setLoading] = useState(false);
 
-  // ✅ 이메일 인증 상태
+  // ✅ EMAIL 가입: 이메일 인증 상태
   const [emailRequested, setEmailRequested] = useState(false);
   const [emailVerified, setEmailVerified] = useState(false);
   const [emailCode, setEmailCode] = useState("");
 
-  // ✅ A안: JoinNormal은 EMAIL 전용. SOCIAL state면 KakaoJoin으로 redirect + EMAIL 진입 시 세션 정리
+  // ✅ OTP 쿨다운(429 UX)
+  const [otpCooldown, setOtpCooldown] = useState(0);
+
   useEffect(() => {
-    if (location.state?.signupType === "SOCIAL") {
-      navigate("/auth/join/kakao", { replace: true, state: location.state });
-      return;
-    }
-    sessionStorage.removeItem("kakao_auth_code");
-    sessionStorage.removeItem("kakao_provider_uid");
-    sessionStorage.removeItem("kakao_email");
-    sessionStorage.removeItem("kakao_nickname");
-  }, [location.state, navigate]);
+    if (otpCooldown <= 0) return;
+    const t = setInterval(
+      () => setOtpCooldown((s) => Math.max(0, s - 1)),
+      1000,
+    );
+    return () => clearInterval(t);
+  }, [otpCooldown]);
 
   const handleFormChange = (e) => {
     const { name, value } = e.target;
@@ -460,15 +482,11 @@ export default function JoinNormal() {
 
   const handleNumberOnlyChange = (e) => {
     const { name, value } = e.target;
-    const onlyNumber = (value || "").replace(/[^0-9]/g, "");
+    const onlyNumber = value.replace(/[^0-9]/g, "");
     setForm((prev) => ({ ...prev, [name]: onlyNumber }));
   };
 
   const openPostcode = () => {
-    if (!window?.daum?.Postcode) {
-      setError("우편번호 스크립트가 로드되지 않았습니다.");
-      return;
-    }
     new window.daum.Postcode({
       oncomplete: function (data) {
         let fullAddress = data.address;
@@ -516,80 +534,174 @@ export default function JoinNormal() {
     return `${form.tel1}-${t2}-${t3}`;
   }, [form.tel1, form.tel2, form.tel3]);
 
-  const phoneMobile = useMemo(() => {
+  const phoneMobileText = useMemo(() => {
     const m2 = (form.mobile2 || "").trim();
     const m3 = (form.mobile3 || "").trim();
     if (!m2 || !m3) return "";
     return `${form.mobile1}-${m2}-${m3}`;
   }, [form.mobile1, form.mobile2, form.mobile3]);
 
+  // ✅ API 전송용 휴대폰(숫자만)
+  const phoneMobileDigits = useMemo(() => {
+    const m2 = digitsOnly(form.mobile2);
+    const m3 = digitsOnly(form.mobile3);
+    if (!m2 || !m3) return "";
+    return `${digitsOnly(form.mobile1)}${m2}${m3}`;
+  }, [form.mobile1, form.mobile2, form.mobile3]);
+
+  // --- SOCIAL 상태 복원(필요 시) ---
+  const socialStateFromRoute =
+    location.state && location.state.signupType === "SOCIAL"
+      ? location.state
+      : null;
+
+  const socialStateFromStorage = (() => {
+    const uid = sessionStorage.getItem("kakao_provider_uid");
+    if (!uid) return null;
+    return {
+      signupType: "SOCIAL",
+      socialProvider: "KAKAO",
+      socialProviderUid: uid,
+      email: sessionStorage.getItem("kakao_email") ?? "",
+      nickname: sessionStorage.getItem("kakao_nickname") ?? "",
+      phone: "",
+    };
+  })();
+
+  const socialState = socialStateFromRoute ?? socialStateFromStorage;
+  const isSocial = socialState?.signupType === "SOCIAL";
+
+  useEffect(() => {
+    if (!isSocial) return;
+    setForm((prev) => ({
+      ...prev,
+      email: socialState.email ?? prev.email,
+      nickname: socialState.nickname ?? prev.nickname,
+    }));
+  }, [isSocial, socialState]);
+
+  // ✅ 1) Start (가입 세션 + OTP 발송)
   const signupStart = async () => {
-    // ✅ EMAIL 전용 검증
+    if (loading) return; // ✅ 연타 방지
+    if (otpCooldown > 0) {
+      throw new Error(
+        `OTP 재요청 대기 중입니다. ${otpCooldown}초 후 다시 시도해주세요.`,
+      );
+    }
+
+    // 공통 필수
     if (!form.nickname?.trim()) throw new Error("닉네임을 입력하세요.");
-    if (!phoneMobile) throw new Error("휴대전화 번호를 완성해주세요.");
-    if (!form.email.trim()) throw new Error("이메일을 입력하세요.");
-    if (!form.password) throw new Error("비밀번호를 입력하세요.");
-    if (form.password !== form.passwordConfirm)
-      throw new Error("비밀번호가 일치하지 않습니다.");
+    if (!phoneMobileDigits) throw new Error("휴대전화 번호를 완성해주세요.");
+
+    // EMAIL 가입
+    if (!isSocial) {
+      if (!form.email.trim()) throw new Error("이메일을 입력하세요.");
+      if (!form.password) throw new Error("비밀번호를 입력하세요.");
+      if (form.password !== form.passwordConfirm)
+        throw new Error("비밀번호가 일치하지 않습니다.");
+    } else {
+      // SOCIAL 가입(JoinNormal을 소셜로도 재사용하는 경우)
+      if (!form.email.trim()) throw new Error("이메일을 입력하세요.");
+      if (!socialState?.socialProviderUid) {
+        throw new Error(
+          "소셜 UID가 없습니다. 카카오 콜백부터 다시 진행해주세요.",
+        );
+      }
+      // ⚠️ SOCIAL도 백엔드가 password를 필수로 요구한다면 여기서 임시 비번을 생성해야 함.
+      // 현재는 KakaoJoin에서 처리하므로 JoinNormal은 EMAIL 기준으로 사용하는 것을 권장.
+    }
 
     setLoading(true);
+    setError("");
     try {
-      const payload = {
-        signupType: "EMAIL",
-        email: form.email.trim(),
-        password: form.password,
-        nickname: form.nickname.trim(),
-        phone: phoneMobile,
-      };
+      const payload = isSocial
+        ? {
+            signupType: "SOCIAL",
+            socialProvider: socialState.socialProvider ?? "KAKAO",
+            socialProviderUid: socialState.socialProviderUid,
+            email: form.email.trim(),
+            nickname: form.nickname.trim(),
+            phone: phoneMobileDigits,
+          }
+        : {
+            signupType: "EMAIL",
+            email: form.email.trim(),
+            password: form.password,
+            nickname: form.nickname.trim(),
+            phone: phoneMobileDigits,
+          };
 
       const res = await authApi.signupStart(payload);
-      const key = res?.signupKey;
-      if (!key) throw new Error("signupStart 응답에 signupKey가 없습니다.");
+
+      const data = getApiData(res);
+      const key = data?.signupKey;
+
+      if (!key) {
+        console.error("signupStart response =", res);
+        throw new Error("signupStart 응답에 signupKey가 없습니다.");
+      }
 
       setSignupKey(key);
       setStep("OTP");
+
+      if (data?.otpCooldownSeconds)
+        setOtpCooldown(Number(data.otpCooldownSeconds) || 0);
+      if (data?.devOtp) setOtpCode(String(data.devOtp));
+    } catch (e) {
+      const status = e?.response?.status;
+      if (status === 429) {
+        // 서버가 내려주는 Retry-After 또는 data.otpCooldownSeconds 활용 가능
+        const retryAfter = Number(e?.response?.headers?.["retry-after"]);
+        const cool =
+          Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 60;
+        setOtpCooldown(cool);
+        throw new Error(
+          `OTP 요청이 너무 많습니다. ${cool}초 후 다시 시도해주세요.`,
+        );
+      }
+      throw e;
     } finally {
       setLoading(false);
     }
   };
 
+  // ✅ 2) Verify OTP
   const verifyOtp = async () => {
+    if (loading) return;
     if (!signupKey) throw new Error("signupKey가 없습니다. 다시 시도해주세요.");
     if (!otpCode.trim()) throw new Error("인증번호(OTP)를 입력하세요.");
-    if (!phoneMobile) throw new Error("휴대전화 번호를 완성해주세요.");
+    if (!phoneMobileDigits) throw new Error("휴대전화 번호를 완성해주세요.");
 
     setLoading(true);
+    setError("");
     try {
       await authApi.signupVerifyOtp({
         signupKey,
-        phone: phoneMobile,
+        phone: phoneMobileDigits,
         otpCode: otpCode.trim(),
       });
 
-      // ✅ EMAIL은 이메일 인증 단계로 이동
+      // EMAIL이면 COMPLETE 단계로
       setStep("COMPLETE");
     } finally {
       setLoading(false);
     }
   };
 
+  // ✅ 3) 이메일 인증 메일 요청
   const requestEmailVerification = async () => {
-    if (!signupKey) {
-      setError("signupKey가 없습니다.");
-      return;
-    }
+    if (loading) return;
+    if (!signupKey) return setError("signupKey가 없습니다.");
     setError("");
     setLoading(true);
 
     try {
       const res = await authApi.signupEmailRequest({ signupKey });
 
-      // ✅ 백엔드가 devCode 내려주는 경우 대비(개발용)
+      // unwrap 혼재 대응
+      const body = res?.data ?? res;
       const devCode =
-        res?.data?.data?.devCode ||
-        res?.data?.devCode ||
-        res?.data?.data?.code ||
-        "";
+        body?.data?.devCode || body?.devCode || body?.data?.code || "";
 
       if (devCode) setEmailCode(devCode);
       setEmailRequested(true);
@@ -602,7 +714,9 @@ export default function JoinNormal() {
     }
   };
 
+  // ✅ 4) 이메일 인증 확인
   const confirmEmailVerification = async () => {
+    if (loading) return;
     if (!signupKey) return setError("signupKey가 없습니다.");
     if (!emailCode.trim()) return setError("이메일 인증 코드를 입력하세요.");
 
@@ -623,25 +737,34 @@ export default function JoinNormal() {
     }
   };
 
+  // ✅ 5) Complete (users 생성 + 토큰 발급)
   const completeSignup = async () => {
+    if (loading) return;
     if (!signupKey) throw new Error("signupKey가 없습니다. 다시 시도해주세요.");
     if (!emailVerified) throw new Error("이메일 인증을 완료해주세요.");
 
     setLoading(true);
+    setError("");
     try {
       const res = await authApi.signupComplete({ signupKey });
-      const accessToken = res?.accessToken;
-      if (!accessToken)
+
+      const data = getApiData(res);
+      const accessToken = data?.accessToken;
+
+      if (!accessToken) {
+        console.error("signupComplete response =", res);
         throw new Error("회원가입 완료 응답에 accessToken이 없습니다.");
+      }
 
       tokenStore.setAccess(accessToken);
       login();
-      navigate("/", { replace: true });
+      navigate("/");
     } finally {
       setLoading(false);
     }
   };
 
+  // ✅ Submit: step에 따라 분기
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError("");
@@ -679,6 +802,11 @@ export default function JoinNormal() {
 
         <div style={{ marginBottom: 20, color: "#666", fontSize: 13 }}>
           현재 단계: <b>{stepTitle}</b>
+          {otpCooldown > 0 && (
+            <span style={{ marginLeft: 10, color: "#e11d48" }}>
+              (OTP 재요청 대기: {otpCooldown}s)
+            </span>
+          )}
           {signupKey && (
             <span style={{ marginLeft: 10, color: "#999" }}>
               (signupKey: {String(signupKey).slice(0, 8)}…)
@@ -764,38 +892,43 @@ export default function JoinNormal() {
               </td>
             </tr>
 
-            <tr>
-              <th>
-                비밀번호 <span className="req">*</span>
-              </th>
-              <td>
-                <input
-                  className="form-input"
-                  type="password"
-                  name="password"
-                  value={form.password}
-                  onChange={handleFormChange}
-                  placeholder="8~16자"
-                  disabled={loading || step !== "FORM"}
-                />
-              </td>
-            </tr>
+            {/* EMAIL 가입 전용 비밀번호 */}
+            {!isSocial && (
+              <>
+                <tr>
+                  <th>
+                    비밀번호 <span className="req">*</span>
+                  </th>
+                  <td>
+                    <input
+                      className="form-input"
+                      type="password"
+                      name="password"
+                      value={form.password}
+                      onChange={handleFormChange}
+                      placeholder="8~16자"
+                      disabled={loading || step !== "FORM"}
+                    />
+                  </td>
+                </tr>
 
-            <tr>
-              <th>
-                비밀번호 확인 <span className="req">*</span>
-              </th>
-              <td>
-                <input
-                  className="form-input"
-                  type="password"
-                  name="passwordConfirm"
-                  value={form.passwordConfirm}
-                  onChange={handleFormChange}
-                  disabled={loading || step !== "FORM"}
-                />
-              </td>
-            </tr>
+                <tr>
+                  <th>
+                    비밀번호 확인 <span className="req">*</span>
+                  </th>
+                  <td>
+                    <input
+                      className="form-input"
+                      type="password"
+                      name="passwordConfirm"
+                      value={form.passwordConfirm}
+                      onChange={handleFormChange}
+                      disabled={loading || step !== "FORM"}
+                    />
+                  </td>
+                </tr>
+              </>
+            )}
 
             <tr>
               <th>
@@ -937,9 +1070,9 @@ export default function JoinNormal() {
                   />
                 </div>
 
-                {phoneMobile && (
+                {phoneMobileText && (
                   <div style={{ marginTop: 6, fontSize: 12, color: "#666" }}>
-                    입력된 휴대전화: {phoneMobile}
+                    입력된 휴대전화: {phoneMobileText}
                   </div>
                 )}
               </td>
@@ -1045,7 +1178,7 @@ export default function JoinNormal() {
           </div>
         )}
 
-        {/* ✅ COMPLETE 단계: EMAIL 인증 UI */}
+        {/* ✅ COMPLETE 단계: EMAIL만 이메일 인증 UI 표시 */}
         {step === "COMPLETE" && (
           <div style={{ marginTop: 10, marginBottom: 30 }}>
             <p className="section-title">가입 완료</p>
@@ -1184,8 +1317,21 @@ export default function JoinNormal() {
           </button>
 
           {step === "FORM" && (
-            <button type="submit" className="btn-submit" disabled={loading}>
-              {loading ? "처리 중..." : "가입 시작(OTP 발송)"}
+            <button
+              type="submit"
+              className="btn-submit"
+              disabled={loading || otpCooldown > 0}
+              title={
+                otpCooldown > 0
+                  ? `OTP 재요청 대기 중 (${otpCooldown}s)`
+                  : undefined
+              }
+            >
+              {loading
+                ? "처리 중..."
+                : otpCooldown > 0
+                  ? `재시도 (${otpCooldown}s)`
+                  : "가입 시작(OTP 발송)"}
             </button>
           )}
 

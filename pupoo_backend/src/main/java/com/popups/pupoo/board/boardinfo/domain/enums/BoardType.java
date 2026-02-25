@@ -2,5 +2,5 @@
 package com.popups.pupoo.board.boardinfo.domain.enums;
 
 public enum BoardType {
-    FREE, INFO, REVIEW, QNA
+    FREE, INFO, REVIEW, QNA, FAQ
 }

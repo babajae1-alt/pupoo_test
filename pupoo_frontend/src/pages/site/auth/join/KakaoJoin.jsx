@@ -1,77 +1,99 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import { authApi } from "../api/authApi";
 import { tokenStore } from "../../../../app/http/tokenStore";
 import { useAuth } from "../AuthProvider";
 
+const STEP = {
+  INIT: "INIT",
+  FORM: "FORM",
+  OTP: "OTP",
+};
+
+const normalizeDigits = (s) => (s || "").replace(/[^0-9]/g, "");
+
 export default function KakaoJoin() {
   const navigate = useNavigate();
-  const location = useLocation();
   const { login } = useAuth();
 
-  // ✅ StrictMode 2회 실행 방지(초기 가드 1회만)
+  // ✅ StrictMode 2회 실행 방지
   const didInitRef = useRef(false);
 
-  // ✅ state 우선, 없으면 sessionStorage fallback
+  // ✅ 콜백에서 세션에 저장해 둔 카카오 정보
   const kakaoSession = useMemo(() => {
-    const st = location.state || {};
     return {
-      providerUid:
-        st.socialProviderUid ??
-        sessionStorage.getItem("kakao_provider_uid") ??
-        "",
-      email: st.email ?? sessionStorage.getItem("kakao_email") ?? "",
-      nickname: st.nickname ?? sessionStorage.getItem("kakao_nickname") ?? "",
+      providerUid: sessionStorage.getItem("kakao_provider_uid") ?? "",
+      email: sessionStorage.getItem("kakao_email") ?? "",
+      nickname: sessionStorage.getItem("kakao_nickname") ?? "",
     };
-  }, [location.state]);
+  }, []);
 
-  // ✅ 입력값(신규회원)
+  // 입력값(신규회원)
   const [providerUid] = useState(kakaoSession.providerUid);
   const [email, setEmail] = useState(kakaoSession.email);
   const [nickname, setNickname] = useState(kakaoSession.nickname);
   const [phone, setPhone] = useState("");
 
-  // ✅ 플로우 상태: FORM -> OTP
-  const [step, setStep] = useState("FORM");
+  // 플로우 상태
+  const [step, setStep] = useState(STEP.INIT);
+
   const [signupKey, setSignupKey] = useState("");
   const [otpCode, setOtpCode] = useState("");
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
-  const normalizeDigits = (s) => (s || "").replace(/[^0-9]/g, "");
+  // ✅ 소셜 가입용 임시 비밀번호(사용자 입력 X)
+  // - 백엔드가 SOCIAL도 password 필수라서 자동 생성해서 보낸다.
+  const [tempPassword] = useState(() => {
+    const key = "kakao_temp_password";
+    const existing = sessionStorage.getItem(key);
+    if (existing) return existing;
 
-  // ✅ 진입 가드: providerUid 없으면 잘못된 접근
-  useEffect(() => {
-    if (didInitRef.current) return;
-    didInitRef.current = true;
+    // 간단/충분히 랜덤한 임시 비밀번호 생성(최소 12자)
+    const rand = `${crypto.randomUUID()}-${Math.random().toString(36).slice(2)}`;
+    const pwd = rand.replace(/-/g, "").slice(0, 16) + "aA1!";
+    sessionStorage.setItem(key, pwd);
+    return pwd;
+  });
 
-    if (!providerUid) {
-      navigate("/auth/join/joinselect", { replace: true });
-      return;
-    }
+  // ✅ 카카오 이메일이 있으면 수정 불가(정책 A)
+  const hasKakaoEmail = !!(kakaoSession.email || "").trim();
 
-    setStep("FORM");
-  }, [navigate, providerUid]);
-
-  // ✅ 버튼 활성화 조건
+  // ✅ 버튼 활성화 조건(정책 A: 이메일 필수)
   const emailTrim = (email || "").trim();
   const nickTrim = (nickname || "").trim() || "kakao_user";
   const phoneDigits = normalizeDigits(phone);
 
   const canSendOtp =
     !loading &&
-    step === "FORM" &&
+    step === STEP.FORM &&
     !!providerUid &&
-    !!emailTrim &&
+    !!emailTrim && // ✅ 정책 A: 이메일 필수
     phoneDigits.length >= 10;
 
   const canVerify =
     !loading &&
-    step === "OTP" &&
+    step === STEP.OTP &&
     !!signupKey &&
     phoneDigits.length >= 10 &&
     (otpCode || "").trim().length >= 4;
+
+  /**
+   * ✅ 페이지 진입 시 신규회원 전용 진입 검증
+   * - providerUid 없으면 잘못된 진입(새로고침/직접 접근) -> 로그인으로 복귀
+   */
+  useEffect(() => {
+    if (didInitRef.current) return;
+    didInitRef.current = true;
+
+    if (!providerUid) {
+      navigate("/auth/login", { replace: true });
+      return;
+    }
+
+    setStep(STEP.FORM);
+  }, [navigate, providerUid]);
 
   // 1) 신규회원: OTP 발송 (signup/start)
   const sendOtp = async () => {
@@ -86,11 +108,13 @@ export default function KakaoJoin() {
         socialProvider: "KAKAO",
         socialProviderUid: providerUid,
         email: emailTrim,
+        password: tempPassword,
         nickname: nickTrim,
-        phone: phoneDigits, // 백엔드가 하이픈 요구하면 변환 필요
+        phone: phoneDigits,
       });
 
       const key = res?.signupKey;
+
       if (!key) {
         console.error("signupStart response =", res);
         setError("signupKey가 없습니다. 응답 구조 확인 필요");
@@ -98,10 +122,11 @@ export default function KakaoJoin() {
       }
 
       setSignupKey(key);
-      setStep("OTP");
+      setStep(STEP.OTP);
 
-      // devOtp 내려주는 경우 자동 채움(옵션)
-      if (res?.devOtp) setOtpCode(String(res.devOtp));
+      if (res?.devOtp) {
+        setOtpCode(String(res.data.devOtp));
+      }
     } catch (e) {
       console.error(e);
       setError(e?.response?.data?.message ?? e?.message ?? "OTP 발송 실패");
@@ -133,13 +158,14 @@ export default function KakaoJoin() {
         return;
       }
 
-      // ✅ 가입 완료 후 카카오 세션 정리
+      tokenStore.setAccess(accessToken);
+      login();
+
+      sessionStorage.removeItem("kakao_temp_password");
       sessionStorage.removeItem("kakao_provider_uid");
       sessionStorage.removeItem("kakao_email");
       sessionStorage.removeItem("kakao_nickname");
 
-      tokenStore.setAccess(accessToken);
-      login();
       navigate("/", { replace: true });
     } catch (e) {
       console.error(e);
@@ -149,24 +175,29 @@ export default function KakaoJoin() {
     }
   };
 
+  // ───────── UI ─────────
+  if (step === STEP.INIT) {
+    return <div style={{ padding: 24 }}>카카오 인증 확인 중...</div>;
+  }
+
   return (
     <div style={{ maxWidth: 520, margin: "60px auto", padding: 20 }}>
       <h2 style={{ textAlign: "center" }}>카카오 회원가입</h2>
 
       {error && <p style={{ color: "red", marginTop: 10 }}>{error}</p>}
 
-      <div style={{ marginTop: 12, fontSize: 14, color: "#555" }}>
-        <div>카카오 UID: {providerUid || "(없음)"}</div>
+      <div style={{ marginTop: 12, fontSize: 12, color: "#666" }}>
+        (신규 회원 전용) 카카오 UID: {providerUid || "(없음)"}
       </div>
 
       {/* FORM */}
-      {step === "FORM" && (
+      {step === STEP.FORM && (
         <div style={{ marginTop: 16 }}>
           <input
             value={email}
             onChange={(e) => setEmail(e.target.value)}
-            placeholder="이메일을 입력하세요"
-            disabled={loading}
+            placeholder="이메일을 입력하세요(필수)"
+            disabled={loading || hasKakaoEmail}
             style={{
               width: "100%",
               height: 44,
@@ -206,20 +237,14 @@ export default function KakaoJoin() {
             }}
           />
 
-          {!providerUid && (
-            <div style={{ marginTop: 10, fontSize: 12, color: "#a00" }}>
-              카카오 UID가 없습니다. “카카오로 계속하기”부터 다시 진행해주세요.
-            </div>
-          )}
-
           {!emailTrim && (
-            <div style={{ marginTop: 6, fontSize: 12, color: "#666" }}>
-              카카오에서 이메일을 못 받은 경우, 이메일을 직접 입력해야 합니다.
+            <div style={{ marginTop: 6, fontSize: 12, color: "#a00" }}>
+              이메일은 필수입니다. 카카오에서 이메일을 못 받은 경우 직접
+              입력해주세요.
             </div>
           )}
 
           <button
-            type="button"
             onClick={sendOtp}
             disabled={!canSendOtp}
             style={{
@@ -234,13 +259,32 @@ export default function KakaoJoin() {
               cursor: canSendOtp ? "pointer" : "not-allowed",
             }}
           >
-            {loading ? "처리중..." : "OTP 보내기"}
+            {loading ? "처리중..." : "가입 시작(OTP 발송)"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate("/auth/login")}
+            disabled={loading}
+            style={{
+              width: "100%",
+              height: 44,
+              marginTop: 10,
+              borderRadius: 10,
+              border: "1px solid #ddd",
+              background: "#fff",
+              color: "#333",
+              fontWeight: 600,
+              cursor: loading ? "not-allowed" : "pointer",
+            }}
+          >
+            로그인으로 돌아가기
           </button>
         </div>
       )}
 
       {/* OTP */}
-      {step === "OTP" && (
+      {step === STEP.OTP && (
         <>
           <div style={{ marginTop: 12 }}>
             <input
@@ -261,12 +305,11 @@ export default function KakaoJoin() {
               }}
             />
             <div style={{ marginTop: 8, fontSize: 12, color: "#666" }}>
-              OTP가 발송되었습니다. 인증번호를 입력하면 즉시 가입이 완료됩니다.
+              OTP가 발송되었습니다. 인증번호를 입력하면 가입이 완료됩니다.
             </div>
           </div>
 
           <button
-            type="button"
             onClick={verifyOtpAndComplete}
             disabled={!canVerify}
             style={{
@@ -287,7 +330,7 @@ export default function KakaoJoin() {
           <button
             type="button"
             onClick={() => {
-              setStep("FORM");
+              setStep(STEP.FORM);
               setSignupKey("");
               setOtpCode("");
               setError("");

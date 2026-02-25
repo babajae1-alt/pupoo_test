@@ -1,6 +1,5 @@
 // file: src/main/java/com/popups/pupoo/auth/security/config/SecurityConfig.java
 package com.popups.pupoo.auth.security.config;
-
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.popups.pupoo.auth.security.authentication.filter.JwtAuthenticationFilter;
 import com.popups.pupoo.auth.security.handler.JwtAccessDeniedHandler;
@@ -9,7 +8,6 @@ import com.popups.pupoo.auth.token.JwtProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
-import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.web.SecurityFilterChain;
@@ -21,7 +19,6 @@ import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import java.util.List;
 
 @Configuration
-@EnableMethodSecurity
 public class SecurityConfig {
 
     private final JwtProvider jwtProvider;
@@ -79,6 +76,10 @@ public class SecurityConfig {
             .requestMatchers(HttpMethod.POST, "/api/auth/logout").permitAll()
             .requestMatchers(HttpMethod.POST, "/api/auth/signup/**").permitAll()
 
+            // OAuth(카카오 등) - 로그인 전 호출되는 엔드포인트
+            .requestMatchers(HttpMethod.POST, "/api/auth/oauth/**").permitAll()
+            .requestMatchers(HttpMethod.GET, "/api/auth/oauth/**").permitAll()
+
             // 운영/문서
             .requestMatchers(HttpMethod.GET, "/api/ping").permitAll()
             .requestMatchers(HttpMethod.GET, "/actuator/health").permitAll()
@@ -93,6 +94,9 @@ public class SecurityConfig {
             .requestMatchers(HttpMethod.GET, "/api/notices").permitAll()
             .requestMatchers(HttpMethod.GET, "/api/notices/*").permitAll()
 
+            .requestMatchers(HttpMethod.GET, "/api/faqs").permitAll()
+            .requestMatchers(HttpMethod.GET, "/api/faqs/*").permitAll()
+
             .requestMatchers(HttpMethod.GET, "/api/events").permitAll()
             .requestMatchers(HttpMethod.GET, "/api/events/*").permitAll()
 
@@ -105,17 +109,31 @@ public class SecurityConfig {
             .requestMatchers(HttpMethod.GET, "/api/booths").permitAll()
             .requestMatchers(HttpMethod.GET, "/api/booths/*").permitAll()
 
-            //  USER 가능
+            .requestMatchers(HttpMethod.GET, "/api/qnas").permitAll()
+            .requestMatchers(HttpMethod.GET, "/api/qnas/*").permitAll()
 
-            // DB에 ROLE_ROLE_USER가 들어가 있다면 아래처럼 둘 다 허용해야 함
+            .requestMatchers(HttpMethod.GET, "/api/galleries").permitAll()
+            .requestMatchers(HttpMethod.GET, "/api/galleries/*").permitAll()
+
+            .requestMatchers(HttpMethod.GET, "/api/replies").permitAll()
+
+            // ADMIN 전용
+            .requestMatchers("/api/admin/**").hasRole("ADMIN")
+
+            // USER 전용
+            .requestMatchers("/api/users/me/**").hasRole("USER")
+            .requestMatchers("/api/payments/**").hasRole("USER")
+            .requestMatchers("/api/refunds/**").hasRole("USER")
+            .requestMatchers("/api/notifications/**").hasRole("USER")
+
             .requestMatchers(HttpMethod.POST, "/api/event-registrations")
-                .hasAnyAuthority("ROLE_USER", "ROLE_ROLE_USER")
+                .hasRole("USER")
             .requestMatchers(HttpMethod.DELETE, "/api/event-registrations/**")
-                .hasAnyAuthority("ROLE_USER", "ROLE_ROLE_USER")
+                .hasRole("USER")
             .requestMatchers(HttpMethod.GET, "/api/users/me/event-registrations")
-                .hasAnyAuthority("ROLE_USER", "ROLE_ROLE_USER")
+                .hasRole("USER")
 
-            .anyRequest().authenticated()
+            .anyRequest().hasRole("USER")
         );
 
         http.addFilterBefore(
